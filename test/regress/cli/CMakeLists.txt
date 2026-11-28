@@ -1263,7 +1263,10 @@ set(regress_0_tests
   regress0/nl/dd.sin-cos-346-b-chunk-0210_unsat.smt2
   regress0/nl/div-ideal-cancellation-cov.smt2
   regress0/nl/div-ideal-cancellation.smt2
+  regress0/nl/div-ideal-mod-premise.smt2
+  regress0/nl/div-ideal-mod-product.smt2
   regress0/nl/div-ideal-no-coprime-sat.smt2
+  regress0/nl/div-ideal-two-divisors-sat.smt2
   regress0/nl/exp-monotonic-nonconst-mv.smt2
   regress0/nl/iand0.smt2
   regress0/nl/iand-no-init.smt2

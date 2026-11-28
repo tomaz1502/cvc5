@@ -13,10 +13,14 @@
 #include "theory/arith/nl/ideal/div_ideal_solver.h"
 
 #include <algorithm>
+#include <fstream>
+#include <functional>
 #include <sstream>
 
 #include "expr/skolem_manager.h"
 #include "options/arith_options.h"
+#include "printer/printer.h"
+#include "smt/print_benchmark.h"
 #include "theory/arith/inference_manager.h"
 #include "theory/arith/nl/nl_model.h"
 #include "theory/rewriter.h"
@@ -69,13 +73,20 @@ Node getQuotientVarOfMod(NodeManager* nm, TNode t)
 
 /**
  * Converts between terms and polynomials of Q[x_0,...,x_k], where x_i stands
- * for the i-th of the given leaves.
+ * for the i-th of the given leaves. A term that is not a leaf and not built
+ * from an operator that we interpret is encoded as the term that the function
+ * expand gives for it.
  */
 class PolyEncoder
 {
  public:
-  PolyEncoder(NodeManager* nm, const std::vector<Node>& leaves)
-      : d_nm(nm), d_leaves(leaves), d_ring(mkRing(leaves.size()))
+  PolyEncoder(NodeManager* nm,
+              const std::vector<Node>& leaves,
+              std::function<Node(const Node&)> expand)
+      : d_nm(nm),
+        d_leaves(leaves),
+        d_expand(expand),
+        d_ring(mkRing(leaves.size()))
   {
     for (size_t i = 0, n = leaves.size(); i < n; ++i)
     {
@@ -122,7 +133,13 @@ class PolyEncoder
               - encode(n[1]) * encodeLeaf(getQuotientVarOfMod(d_nm, n));
         break;
       case Kind::INTS_DIVISION_TOTAL: res = encodeLeaf(getQuotientVar(n)); break;
-      default: res = encodeLeaf(n); break;
+      default:
+      {
+        // either a variable that we expand, or a leaf
+        Node e = d_expand(n);
+        res = e.isNull() ? encodeLeaf(n) : encode(e);
+        break;
+      }
     }
     d_cache.emplace(n, res);
     return res;
@@ -183,6 +200,8 @@ class PolyEncoder
   NodeManager* d_nm;
   std::vector<Node> d_leaves;
   std::unordered_map<Node, size_t> d_index;
+  /** Gives the term to encode in place of a variable, or null */
+  std::function<Node(const Node&)> d_expand;
   CoCoA::ring d_ring;
   std::unordered_map<Node, CoCoA::RingElem> d_cache;
 };
@@ -233,6 +252,7 @@ DivIdealSolver::DivIdealSolver(Env& env,
       d_astate(state),
       d_im(im),
       d_model(model),
+      d_stats(statisticsRegistry()),
       d_derivedSent(false)
 {
   d_true = nodeManager()->mkConst(true);
@@ -249,11 +269,109 @@ DivIdealSolver::DivIdealSolver(Env& env,
 
 DivIdealSolver::~DivIdealSolver() {}
 
+DivIdealSolver::Statistics::Statistics(StatisticsRegistry& sr)
+    : d_bases(sr.registerInt("theory::arith::nl::divIdeal::bases")),
+      d_noBasis(sr.registerInt("theory::arith::nl::divIdeal::noBasis")),
+      d_reductions(sr.registerInt("theory::arith::nl::divIdeal::reductions")),
+      d_rational(sr.registerInt("theory::arith::nl::divIdeal::rational")),
+      d_inferences(sr.registerInt("theory::arith::nl::divIdeal::inferences"))
+{
+}
+
+DivIdealSolver::DivTerm& DivIdealSolver::getDivTerm(const Node& k)
+{
+  auto it = d_divTerms.find(k);
+  if (it == d_divTerms.end())
+  {
+    DivTerm dt;
+    if (k.getKind() == Kind::SKOLEM
+        && nodeManager()->getSkolemManager()->getId(k) == SkolemId::PURIFY)
+    {
+      Node u = SkolemManager::getUnpurifiedForm(k);
+      // divisions by constants are linear
+      if (u.getKind() == Kind::INTS_DIVISION_TOTAL && !u[1].isConst()
+          && u[0].getType().isInteger())
+      {
+        dt.d_quot = k;
+        dt.d_num = u[0];
+        dt.d_den = u[1];
+      }
+    }
+    it = d_divTerms.emplace(k, dt).first;
+  }
+  return it->second;
+}
+
+const DivIdealSolver::AliasTerm& DivIdealSolver::getAliasTerm(const Node& k)
+{
+  auto it = d_aliasTerms.find(k);
+  if (it == d_aliasTerms.end())
+  {
+    NodeManager* nm = nodeManager();
+    AliasTerm at;
+    if (k.getKind() == Kind::SKOLEM && k.getType().isInteger()
+        && nm->getSkolemManager()->getId(k) == SkolemId::PURIFY)
+    {
+      // Is k a variable for (ite (= n 0) u t), where t is (div_total s n) or
+      // (mod_total s n)? We compare the condition with n = 0 after rewriting,
+      // hence k is the same as t whenever the condition is false, whatever u
+      // is.
+      Node u = SkolemManager::getUnpurifiedForm(k);
+      if (u.getKind() == Kind::ITE)
+      {
+        Node t = u[2];
+        Kind tk = t.getKind();
+        if ((tk == Kind::INTS_DIVISION_TOTAL || tk == Kind::INTS_MODULUS_TOTAL)
+            && !t[1].isConst() && t[0].getType().isInteger())
+        {
+          Node cond = rewrite(u[0]);
+          if (cond == rewrite(nm->mkNode(Kind::EQUAL, t[1], d_zero)))
+          {
+            at.d_cond = cond;
+            at.d_else = t;
+            at.d_isMod = tk == Kind::INTS_MODULUS_TOTAL;
+            at.d_quot = at.d_isMod ? getQuotientVarOfMod(nm, t)
+                                   : getQuotientVar(t);
+            // the two literals of the definition of k, where t is written in
+            // terms of the quotient variable
+            Node tq = at.d_isMod
+                          ? nm->mkNode(Kind::SUB,
+                                       t[0],
+                                       nm->mkNode(Kind::MULT, t[1], at.d_quot))
+                          : at.d_quot;
+            for (const Node& def : {u[1], tq})
+            {
+              Node lit = rewrite(k.eqNode(def));
+              if (lit.getKind() == Kind::EQUAL)
+              {
+                d_aliasDefs[lit] = k;
+              }
+            }
+          }
+        }
+      }
+    }
+    it = d_aliasTerms.emplace(k, at).first;
+  }
+  return it->second;
+}
+
+Node DivIdealSolver::getExpansion(const Node& k, const Node& denZero)
+{
+  if (k.getKind() != Kind::SKOLEM)
+  {
+    return Node::null();
+  }
+  const AliasTerm& at = getAliasTerm(k);
+  // Note that d_cond is null if k is not an alias. Otherwise, k is d_else
+  // whenever d_cond is false, which the caller ensures for denZero.
+  return at.d_cond == denZero ? at.d_else : Node::null();
+}
+
 void DivIdealSolver::collectDivTerms(TNode n,
                                      std::unordered_set<Node>& visited,
                                      std::vector<Node>& quots)
 {
-  SkolemManager* sm = nodeManager()->getSkolemManager();
   std::vector<Node> visit{n};
   while (!visit.empty())
   {
@@ -265,27 +383,29 @@ void DivIdealSolver::collectDivTerms(TNode n,
     }
     if (cur.getKind() == Kind::SKOLEM)
     {
-      auto it = d_divTerms.find(cur);
-      if (it == d_divTerms.end())
-      {
-        DivTerm dt;
-        if (sm->getId(cur) == SkolemId::PURIFY)
-        {
-          Node u = SkolemManager::getUnpurifiedForm(cur);
-          // divisions by constants are linear
-          if (u.getKind() == Kind::INTS_DIVISION_TOTAL && !u[1].isConst()
-              && u[0].getType().isInteger())
-          {
-            dt.d_quot = cur;
-            dt.d_num = u[0];
-            dt.d_den = u[1];
-          }
-        }
-        it = d_divTerms.emplace(cur, dt).first;
-      }
-      if (!it->second.d_quot.isNull())
+      if (!getDivTerm(cur).d_quot.isNull())
       {
         quots.push_back(cur);
+        continue;
+      }
+      // A variable for a division or a modulus that includes the case of a
+      // zero divisor also tells us about the division, and for a modulus we
+      // remember that this variable is its remainder.
+      const AliasTerm& at = getAliasTerm(cur);
+      if (!at.d_quot.isNull())
+      {
+        DivTerm& dt = getDivTerm(at.d_quot);
+        if (!dt.d_quot.isNull())
+        {
+          if (at.d_isMod && dt.d_rem.isNull())
+          {
+            dt.d_rem = cur;
+          }
+          if (visited.insert(at.d_quot).second)
+          {
+            quots.push_back(at.d_quot);
+          }
+        }
       }
       continue;
     }
@@ -296,10 +416,14 @@ void DivIdealSolver::collectDivTerms(TNode n,
   }
 }
 
-bool DivIdealSolver::collectLeaves(TNode n, std::vector<Node>& leaves)
+bool DivIdealSolver::collectLeaves(TNode n,
+                                   const Node& denZero,
+                                   std::vector<Node>& leaves)
 {
-  auto it = d_leaves.find(n);
-  if (it == d_leaves.end())
+  std::unordered_map<Node, std::pair<bool, std::vector<Node>>>& cache =
+      d_leaves[denZero];
+  auto it = cache.find(n);
+  if (it == cache.end())
   {
     std::pair<bool, std::vector<Node>> res(true, {});
     switch (n.getKind())
@@ -313,7 +437,7 @@ bool DivIdealSolver::collectLeaves(TNode n, std::vector<Node>& leaves)
       case Kind::INTS_MODULUS_TOTAL:
         for (const Node& nc : n)
         {
-          res.first = res.first && collectLeaves(nc, res.second);
+          res.first = collectLeaves(nc, denZero, res.second) && res.first;
         }
         if (n.getKind() == Kind::INTS_MODULUS_TOTAL)
         {
@@ -324,12 +448,25 @@ bool DivIdealSolver::collectLeaves(TNode n, std::vector<Node>& leaves)
         res.second.push_back(getQuotientVar(n));
         break;
       default:
-        // an integer term that we treat as a variable
-        res.first = n.getType().isInteger();
-        res.second.push_back(n);
+      {
+        Node e = getExpansion(n, denZero);
+        if (!e.isNull())
+        {
+          // a variable that we expand, see PolyEncoder::encode
+          res.first = collectLeaves(e, denZero, res.second);
+        }
+        else
+        {
+          // an integer term that we treat as a variable
+          res.first = n.getType().isInteger();
+          res.second.push_back(n);
+        }
         break;
+      }
     }
-    it = d_leaves.emplace(n, res).first;
+    // (the recursive calls above do not invalidate cache, since references to
+    // the values of an unordered_map are stable)
+    it = cache.emplace(n, res).first;
   }
   addNew(leaves, it->second.second);
   return it->second.first;
@@ -344,8 +481,108 @@ bool DivIdealSolver::isAsserted(const Node& lit)
   return val.isSatLiteral(atom) && val.hasSatValue(atom, value) && value == pol;
 }
 
+Node DivIdealSolver::toInputForm(const Node& n)
+{
+  NodeManager* nm = nodeManager();
+  SkolemManager* sm = nm->getSkolemManager();
+  // the variables are replaced by the terms that they stand for
+  Node on = SkolemManager::getOriginalForm(n);
+  // convert the operators, children first
+  std::vector<Node> visit{on};
+  while (!visit.empty())
+  {
+    Node cur = visit.back();
+    if (d_inputForm.find(cur) != d_inputForm.end())
+    {
+      visit.pop_back();
+      continue;
+    }
+    bool childrenDone = true;
+    for (const Node& c : cur)
+    {
+      if (d_inputForm.find(c) == d_inputForm.end())
+      {
+        visit.push_back(c);
+        childrenDone = false;
+      }
+    }
+    if (!childrenDone)
+    {
+      continue;
+    }
+    visit.pop_back();
+    Node ret = cur;
+    if (cur.getNumChildren() > 0)
+    {
+      std::vector<Node> children;
+      if (cur.getMetaKind() == metakind::PARAMETERIZED)
+      {
+        children.push_back(cur.getOperator());
+      }
+      for (const Node& c : cur)
+      {
+        children.push_back(d_inputForm[c]);
+      }
+      Kind k = cur.getKind();
+      // the total operators agree with div and mod for a non-zero divisor
+      k = k == Kind::INTS_DIVISION_TOTAL
+              ? Kind::INTS_DIVISION
+              : (k == Kind::INTS_MODULUS_TOTAL ? Kind::INTS_MODULUS : k);
+      ret = nm->mkNode(k, children);
+      // (ite (= n 0) (@mod_by_zero s) (mod s n)) is how (mod s n) is defined,
+      // and the same holds for div
+      if (k == Kind::ITE && ret[1].getKind() == Kind::APPLY_UF
+          && ret[1].getNumChildren() == 1)
+      {
+        Kind ek = ret[2].getKind();
+        SkolemId id = sm->getId(ret[1].getOperator());
+        if (((ek == Kind::INTS_MODULUS && id == SkolemId::MOD_BY_ZERO)
+             || (ek == Kind::INTS_DIVISION && id == SkolemId::INT_DIV_BY_ZERO))
+            && ret[1][0] == ret[2][0]
+            && rewrite(ret[0])
+                   == rewrite(nm->mkNode(Kind::EQUAL, ret[2][1], d_zero)))
+        {
+          ret = ret[2];
+        }
+      }
+    }
+    d_inputForm[cur] = ret;
+  }
+  return d_inputForm[on];
+}
+
+void DivIdealSolver::dumpLemma(const Node& lem)
+{
+  const std::string& prefix = options().arith.nlDivIdealDump;
+  if (prefix.empty() || !d_lemmasDumped.insert(lem).second)
+  {
+    return;
+  }
+  // The file is a script with one check-sat per lemma, each of which must
+  // give unsat. We append and close right away, so that nothing is lost if
+  // the solver is interrupted.
+  bool first = d_lemmasDumped.size() == 1;
+  std::ofstream out(prefix + ".lemmas.smt2",
+                    first ? std::ios::trunc : std::ios::app);
+  if (first)
+  {
+    out << "(set-logic ALL)" << std::endl;
+  }
+  out << "(push 1)" << std::endl;
+  // this declares the symbols of the lemma and asserts its negation
+  smt::PrintBenchmark pb(nodeManager(), Printer::getPrinter(out));
+  pb.printAssertions(out, {toInputForm(lem).notNode()});
+  out << "(check-sat)" << std::endl << "(pop 1)" << std::endl;
+}
+
 void DivIdealSolver::check(const std::vector<Node>& assertions)
 {
+  Trace("tomaz") << "assertions received:\n";
+  for (const auto& a: assertions)
+  {
+    Trace("tomaz") << a << "\n";
+  }
+  Trace("tomaz") << "------------------------------------\n\n\n\n";
   d_derived.clear();
   d_derivedSent = false;
 #ifdef CVC5_USE_COCOA
@@ -361,11 +598,14 @@ void DivIdealSolver::check(const std::vector<Node>& assertions)
   {
     return;
   }
-  Trace("nl-div-ideal") << "divs = \n";
+  Trace("tomaz") << "div terms =\n";
   for (auto q: quots) {
-    Trace("nl-div-ideal") << q << "\n";
+    auto d = d_divTerms[q];
+    Trace("tomaz") << "quot = " << d.d_quot << "\n";
+    Trace("tomaz") << "num = " << d.d_num << "\n";
+    Trace("tomaz") << "den = " << d.d_den << "\n";
   }
-  Trace("nl-div-ideal") << "-------\n";
+  Trace("tomaz") << "------------------\n";
   std::sort(quots.begin(), quots.end());
   std::map<Node, std::vector<DivTerm>> groups;
   for (const Node& q : quots)
@@ -402,41 +642,54 @@ void DivIdealSolver::check(const std::vector<Node>& assertions)
     {
       continue;
     }
+    // Since den is not zero under this premise, the variables that stand for
+    // (ite (= den 0) u t) are the same as t. We recognize them by their
+    // condition.
+    Node denZero = rewrite(nm->mkNode(Kind::EQUAL, den, d_zero));
     // The terms we work with, as polynomials. We take the equalities that are
     // connected to the divisions via the variables they contain.
     std::vector<Node> leaves;
-    std::vector<DivTerm> divs;
-    if (!collectLeaves(den, leaves))
+    std::vector<DivTerm> polyDivs;
+    if (!collectLeaves(den, denZero, leaves))
     {
       continue;
     }
     for (const DivTerm& dt : g.second)
     {
       std::vector<Node> dleaves;
-      if (collectLeaves(dt.d_num, dleaves))
+      if (collectLeaves(dt.d_num, denZero, dleaves))
       {
-        divs.push_back(dt);
+        polyDivs.push_back(dt);
         addNew(leaves, dleaves);
       }
     }
-    if (divs.empty())
+    if (polyDivs.empty())
     {
       continue;
     }
-    std::vector<Node> geqs;
+    std::vector<Node> relevantEqs;
     std::unordered_set<Node> vars(leaves.begin(), leaves.end());
     bool changed = true;
-    while (changed && geqs.size() < s_maxEqualities)
+    while (changed && relevantEqs.size() < s_maxEqualities)
     {
       changed = false;
       for (const Node& eq : eqs)
       {
-        if (std::find(geqs.begin(), geqs.end(), eq) != geqs.end())
+        if (std::find(relevantEqs.begin(), relevantEqs.end(), eq) != relevantEqs.end())
+        {
+          continue;
+        }
+        // The definition of a variable that we expand is of no use: one of
+        // its literals becomes 0 = 0, and the other one is for den = 0.
+        auto itd = d_aliasDefs.find(eq);
+        if (itd != d_aliasDefs.end()
+            && !getExpansion(itd->second, denZero).isNull())
         {
           continue;
         }
         std::vector<Node> eleaves;
-        if (!collectLeaves(eq[0], eleaves) || !collectLeaves(eq[1], eleaves))
+        if (!collectLeaves(eq[0], denZero, eleaves)
+            || !collectLeaves(eq[1], denZero, eleaves))
         {
           continue;
         }
@@ -446,29 +699,32 @@ void DivIdealSolver::check(const std::vector<Node>& assertions)
         {
           continue;
         }
-        geqs.push_back(eq);
+        relevantEqs.push_back(eq);
         vars.insert(eleaves.begin(), eleaves.end());
         changed = true;
-        if (geqs.size() >= s_maxEqualities)
+        if (relevantEqs.size() >= s_maxEqualities)
         {
           break;
         }
       }
     }
-    std::sort(geqs.begin(), geqs.end());
+    std::sort(relevantEqs.begin(), relevantEqs.end());
     // compute the inferences, unless we did so already
     std::vector<Node> keyc;
     keyc.push_back(den);
-    for (const DivTerm& dt : divs)
+    for (const DivTerm& dt : polyDivs)
     {
       keyc.push_back(dt.d_quot);
     }
-    keyc.insert(keyc.end(), geqs.begin(), geqs.end());
+    keyc.insert(keyc.end(), relevantEqs.begin(), relevantEqs.end());
     Node key = nm->mkNode(Kind::SEXPR, keyc);
     auto itc = d_cache.find(key);
     if (itc == d_cache.end())
     {
-      itc = d_cache.emplace(key, computeInferences(den, divs, geqs)).first;
+      itc = d_cache
+                .emplace(key,
+                         computeInferences(den, denZero, polyDivs, relevantEqs))
+                .first;
     }
     // send those that the model violates
     for (const Inference& inf : itc->second)
@@ -512,12 +768,16 @@ void DivIdealSolver::check(const std::vector<Node>& assertions)
       {
         Trace("nl-div-ideal") << "...lemma: " << lem << std::endl;
         d_im.addPendingLemma(lem, InferenceId::ARITH_NL_DIV_IDEAL);
+        dumpLemma(lem);
       }
       else if (allAsserted)
       {
         Trace("nl-div-ideal")
             << "...derived fact: " << inf.d_conclusion << std::endl;
         d_derived.emplace_back(inf.d_conclusion, lem);
+        // the fact is used without the lemma being sent, unless a solver that
+        // uses it sends a lemma
+        dumpLemma(lem);
       }
     }
   }
@@ -526,6 +786,7 @@ void DivIdealSolver::check(const std::vector<Node>& assertions)
 
 std::vector<DivIdealSolver::Inference> DivIdealSolver::computeInferences(
     const Node& den,
+    const Node& denZero,
     const std::vector<DivTerm>& divs,
     const std::vector<Node>& eqs)
 {
@@ -536,19 +797,22 @@ std::vector<DivIdealSolver::Inference> DivIdealSolver::computeInferences(
                         << divs.size() << " divisions and " << eqs.size()
                         << " equalities" << std::endl;
   std::vector<Node> leaves;
-  collectLeaves(den, leaves);
+  collectLeaves(den, denZero, leaves);
   for (const DivTerm& dt : divs)
   {
-    collectLeaves(dt.d_num, leaves);
+    collectLeaves(dt.d_num, denZero, leaves);
   }
   for (const Node& eq : eqs)
   {
-    collectLeaves(eq[0], leaves);
-    collectLeaves(eq[1], leaves);
+    collectLeaves(eq[0], denZero, leaves);
+    collectLeaves(eq[1], denZero, leaves);
   }
   try
   {
-    PolyEncoder enc(nm, leaves);
+    // the encoder expands the same variables as collectLeaves
+    PolyEncoder enc(nm, leaves, [this, &denZero](const Node& k) {
+      return getExpansion(k, denZero);
+    });
     // The generators of the ideal: the divisor comes first, followed by the
     // polynomials that are zero. We remember the equality each one is from.
     std::vector<CoCoA::RingElem> gens;
@@ -569,11 +833,24 @@ std::vector<DivIdealSolver::Inference> DivIdealSolver::computeInferences(
       }
     }
     CofactorBasis basis(enc.getRing(), gens);
+    ++d_stats.d_bases;
     if (!basis.compute(s_basisTimeLimit) || basis.isTrivial())
     {
       Trace("nl-div-ideal") << "...no basis" << std::endl;
+      ++d_stats.d_noBasis;
       return infs;
     }
+    // The reductions that we cannot use since a coefficient is not an integer,
+    // for --nl-div-ideal-dump: what was rejected, and the polynomials.
+    std::vector<std::string> rejected;
+    bool dump = !options().arith.nlDivIdealDump.empty();
+    auto reject = [&](const char* kind, const std::string& polys) {
+      ++d_stats.d_rational;
+      if (dump)
+      {
+        rejected.push_back(std::string(kind) + " " + polys);
+      }
+    };
     // reduce the numerators: nums[i] = nfs[i] + sum_j cofs[i][j] * gens[j]
     size_t ndivs = divs.size();
     std::vector<CoCoA::RingElem> nums;
@@ -586,13 +863,20 @@ std::vector<DivIdealSolver::Inference> DivIdealSolver::computeInferences(
     {
       const DivTerm& dt = divs[i];
       nums.push_back(enc.encode(dt.d_num));
-      rems.push_back(nm->mkNode(
-          Kind::SUB, dt.d_num, nm->mkNode(Kind::MULT, den, dt.d_quot)));
+      // The remainder is num - den * quot. If there is a variable for
+      // (mod num den), then it is the same as the remainder since den is not
+      // zero, and we state the conclusion with it.
+      rems.push_back(dt.d_rem.isNull()
+                         ? nm->mkNode(Kind::SUB,
+                                      dt.d_num,
+                                      nm->mkNode(Kind::MULT, den, dt.d_quot))
+                         : dt.d_rem);
       if (!basis.reduce(nums[i], nfs[i], cofs[i]))
       {
         Assert(false) << "Failed to reduce " << dt.d_num;
         continue;
       }
+      ++d_stats.d_reductions;
       Trace("nl-div-ideal") << "  " << dt.d_num << " is congruent to "
                             << enc.decode(nfs[i]) << std::endl;
       if (TraceIsOn("nl-div-ideal"))
@@ -634,6 +918,8 @@ std::vector<DivIdealSolver::Inference> DivIdealSolver::computeInferences(
         // If k is integral, the remainders are the same.
         if (!hasIntegerCoefficients(cofs[i][0] - cofs[rep][0]))
         {
+          reject("pair", dump ? toString(nums[i]) + " ; " + toString(nums[rep])
+                              : "");
           continue;
         }
         for (size_t j = 1, ngens = gens.size(); j < ngens; ++j)
@@ -650,13 +936,20 @@ std::vector<DivIdealSolver::Inference> DivIdealSolver::computeInferences(
         // The numerator differs from its normal form t by k * den, up to
         // polynomials that are zero. If k is integral and t is in the range of
         // the remainder, then t is the remainder.
-        if (nfs[i] == nums[i] || !hasIntegerCoefficients(cofs[i][0]))
+        if (nfs[i] == nums[i])
         {
           continue;
         }
         Node t = enc.decode(nfs[i]);
         if (t.isNull())
         {
+          reject("normalform", dump ? toString(nums[i]) : "");
+          continue;
+        }
+        if (!hasIntegerCoefficients(cofs[i][0]))
+        {
+          reject("cofactor",
+                 dump ? toString(nums[i]) + " ; " + toString(nfs[i]) : "");
           continue;
         }
         t = rewrite(t);
@@ -680,7 +973,33 @@ std::vector<DivIdealSolver::Inference> DivIdealSolver::computeInferences(
       Trace("nl-div-ideal") << "  infer " << inf.d_conclusion << " from "
                             << inf.d_eqs << ", range term " << inf.d_rangeTerm
                             << std::endl;
+      ++d_stats.d_inferences;
       infs.push_back(inf);
+    }
+    if (!rejected.empty())
+    {
+      // One record: the number of variables x[0], ..., the generators of the
+      // ideal (the divisor comes first), and the rejected reductions:
+      //   cofactor p ; t   p - t is in the ideal, but the cofactor of the
+      //                    divisor that we got has a non-integer coefficient
+      //   normalform p     the normal form of p has a non-integer coefficient
+      //   pair p ; p'      p and p' have the same normal form, but the
+      //                    difference of the cofactors of the divisor has a
+      //                    non-integer coefficient
+      // We append and close right away, so that nothing is lost if the solver
+      // is interrupted.
+      std::ofstream out(options().arith.nlDivIdealDump + ".rejected.txt",
+                        std::ios::app);
+      out << "problem " << leaves.size() << std::endl;
+      for (const CoCoA::RingElem& g : gens)
+      {
+        out << "gen " << g << std::endl;
+      }
+      for (const std::string& r : rejected)
+      {
+        out << r << std::endl;
+      }
+      out << "end" << std::endl;
     }
   }
   catch (const CoCoA::ErrorInfo& e)

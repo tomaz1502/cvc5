@@ -407,6 +407,14 @@ name   = "Arithmetic Theory"
   help       = "use ideal membership (Groebner bases) to infer that integer divisions by the same non-constant divisor have equal remainders; requires a build with CoCoA"
 
 [[option]]
+  name       = "nlDivIdealDump"
+  category   = "expert"
+  long       = "nl-div-ideal-dump=PREFIX"
+  type       = "std::string"
+  default    = '""'
+  help       = "for --nl-div-ideal, write its lemmas as queries that must be unsat to PREFIX.lemmas.smt2, and append the ideal membership problems whose result was not used because a coefficient was not an integer to PREFIX.rejected.txt"
+
+[[option]]
   name       = "nlExtTangentPlanes"
   category   = "regular"
   long       = "nl-ext-tplanes"
