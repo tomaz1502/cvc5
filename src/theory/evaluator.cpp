@@ -645,7 +645,12 @@ EvalResult Evaluator::evalInternal(
           else if (x.getNumerator().fitsUnsignedInt())
           {
             uint32_t value = x.getNumerator().toUnsignedInt();
-            if (value <= 256)
+            // We bound the argument, since the result has that many bits.
+            // The bound must not be small: the pow2 solver evaluates pow2 at
+            // the value that a candidate model gives to the argument, and a
+            // term (pow2 c) that is not evaluated is rejected by the theory
+            // of arithmetic.
+            if (value <= 1048576)
             {
               valid = true;
               results[currNode] = EvalResult(Rational(Integer(2).pow(value)));
